@@ -1,0 +1,141 @@
+# Production Dockerfile for FastAPI E-commerce Backend
+FROM python:3.12-slim AS builder
+
+# Set environment variables
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+# Install build dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create virtual environment
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Install Python dependencies
+COPY requirements.txt .
+RUN pip install --upgrade pip && \
+    pip install -r requirements.txt
+
+# Production stage
+FROM python:3.12-slim AS production
+
+# Set environment variables
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONFAULTHANDLER=1 \
+    PORT=8000 \
+    WORKERS=4
+
+# Install runtime dependencies only
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpq5 \
+    curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && apt-get clean
+
+# Copy virtual environment from builder
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Create non-root user for security
+RUN groupadd -r appgroup && useradd -r -g appgroup appuser
+
+# Set working directory
+WORKDIR /app
+
+# Copy application code
+COPY --chown=appuser:appgroup . .
+
+# Create startup script
+RUN cat > /start.sh << 'EOF'
+#!/bin/sh
+set -e
+
+echo "========================================"
+echo "Starting E-commerce Backend Application"
+echo "========================================"
+
+# Wait for database to be ready (if needed)
+if [ -n "$DATABASE_URL" ]; then
+    echo "Checking database connectivity..."
+    max_retries=30
+    retry_count=0
+    
+    while [ $retry_count -lt $max_retries ]; do
+        if python -c "
+import sys
+from sqlalchemy import create_engine
+from sqlalchemy.exc import OperationalError
+try:
+    engine = create_engine('$DATABASE_URL')
+    with engine.connect() as conn:
+        print('Database connection successful')
+        sys.exit(0)
+except OperationalError as e:
+    print(f'Database not ready: {e}')
+    sys.exit(1)
+" 2>/dev/null; then
+            echo "Database is ready!"
+            break
+        fi
+        
+        retry_count=$((retry_count + 1))
+        echo "Waiting for database... attempt $retry_count/$max_retries"
+        sleep 2
+    done
+    
+    if [ $retry_count -eq $max_retries ]; then
+        echo "Warning: Could not connect to database after $max_retries attempts"
+        echo "Continuing anyway..."
+    fi
+fi
+
+# Run database migrations
+echo "Running database migrations..."
+python -m alembic upgrade head
+
+if [ $? -eq 0 ]; then
+    echo "Migrations completed successfully"
+else
+    echo "Warning: Migration failed or no migrations to run"
+fi
+
+# Calculate number of workers
+if [ -z "$WORKERS" ]; then
+    WORKERS=4
+fi
+
+echo "Starting FastAPI application with $WORKERS workers..."
+echo "Server will listen on port $PORT"
+
+# Start the application with uvicorn
+exec python -m uvicorn main:app \
+    --host 0.0.0.0 \
+    --port ${PORT} \
+    --workers ${WORKERS} \
+    --loop uvloop \
+    --http h11 \
+    --proxy-headers \
+    --forwarded-allow-ips '*'
+EOF
+
+RUN chmod +x /start.sh
+
+# Switch to non-root user
+USER appuser
+
+# Expose port
+EXPOSE 8000
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD curl -f http://localhost:${PORT}/ || exit 1
+
+# Set entrypoint
+ENTRYPOINT ["/start.sh"]
